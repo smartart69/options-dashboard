@@ -17,7 +17,7 @@ ASSETS = {
         "type": "disagg",
         "tv_sym": "COMEX:GC1!",
         "yf_fut": "GC=F",
-        "cme_opt_id": 192,
+        "cme_ids": [437, 192],
         "tv_iv": ["CBOE:GVZ", "TVC:GVZ"],
         "yf_iv": "^GVZ",
         "cboe_csv": "GVZ_History.csv",
@@ -29,7 +29,7 @@ ASSETS = {
         "type": "tff",
         "tv_sym": "CME_MINI:ES1!",
         "yf_fut": "ES=F",
-        "cme_opt_id": 138,
+        "cme_ids": [133, 138],
         "tv_iv": ["CBOE:VIX", "TVC:VIX"],
         "yf_iv": "^VIX",
         "cboe_csv": "VIX_History.csv",
@@ -41,7 +41,7 @@ ASSETS = {
         "type": "tff",
         "tv_sym": "CME_MINI:NQ1!",
         "yf_fut": "NQ=F",
-        "cme_opt_id": 148,
+        "cme_ids": [146, 148],
         "tv_iv": ["CBOE:VXN", "TVC:VXN"],
         "yf_iv": "^VXN",
         "cboe_csv": "VXN_History.csv",
@@ -53,7 +53,7 @@ ASSETS = {
         "type": "tff",
         "tv_sym": "CBOT_MINI:YM1!",
         "yf_fut": "YM=F",
-        "cme_opt_id": 142,
+        "cme_ids": [141, 142],
         "tv_iv": ["CBOE:VXD", "TVC:VXD"],
         "yf_iv": "^VXD",
         "cboe_csv": "VXD_History.csv",
@@ -267,11 +267,22 @@ def parse_cme_num(val):
         return None
 
 
+def parse_exp_date(date_str):
+    if not date_str:
+        return None
+    s = str(date_str).strip()
+    for fmt in ("%Y-%m-%d", "%Y%m%d", "%d %b %Y", "%m/%d/%Y"):
+        try:
+            return datetime.strptime(s[:11].strip(), fmt).replace(tzinfo=timezone.utc)
+        except Exception:
+            pass
+    return None
+
+
 def get_cme_next_expiry_iv(symbol, fut_price):
     if cffi_requests is None:
         return None, None, "curl_cffi not installed"
     cfg = ASSETS[symbol]
-    opt_id = cfg["cme_opt_id"]
     cme_headers = {
         "Referer": "https://www.cmegroup.com/markets/metals/precious/gold.quotes.options.html",
         "Accept": "application/json, text/plain, */*",
@@ -279,47 +290,69 @@ def get_cme_next_expiry_iv(symbol, fut_price):
     }
     try:
         sess = cffi_requests.Session(impersonate="chrome124")
-        cat_url = f"https://www.cmegroup.com/CmeWS/mvc/Options/Categories/List/{opt_id}/G?optionTypeFilter="
-        r1 = sess.get(cat_url, headers=cme_headers, timeout=15)
-        if r1.status_code != 200:
-            return None, None, f"CME Categories({opt_id}) HTTP {r1.status_code}"
-        cats = r1.json()
-        if not cats:
-            return None, None, f"CME Categories({opt_id}) empty"
+        cal_data = None
+        used_id = None
+        last_status = ""
 
+        # Try CME ProductCalendar/Options endpoint with Futures & Options IDs
+        for cid in cfg["cme_ids"]:
+            url = f"https://www.cmegroup.com/CmeWS/mvc/ProductCalendar/Options/{cid}"
+            r1 = sess.get(url, headers=cme_headers, timeout=15)
+            last_status = f"ProductCalendar({cid}) HTTP {r1.status_code}"
+            if r1.status_code == 200:
+                try:
+                    j = r1.json()
+                    if j:
+                        cal_data = j
+                        used_id = cid
+                        break
+                except Exception:
+                    last_status = f"ProductCalendar({cid}) non-JSON"
+
+        if not cal_data:
+            return None, None, last_status
+
+        # Extract candidate expirations from either nested or flat JSON
         candidates = []
-        for c in cats:
-            pid = c.get("id") or c.get("optionProductId") or opt_id
-            for exp in c.get("expirations", []):
-                exp_id = exp.get("expiration")
-                label = exp.get("label", "")
-                exp_date_str = exp.get("expirationDate") or exp.get("lastTradeDate") or ""
+        items = cal_data if isinstance(cal_data, list) else (cal_data.get("expirations") or cal_data.get("options") or [cal_data])
+        now_utc = datetime.now(timezone.utc)
+
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            pid = item.get("optionProductId") or item.get("productId") or item.get("id") or used_id
+            exps = item.get("expirations") if isinstance(item.get("expirations"), list) else [item]
+            for e in exps:
+                if not isinstance(e, dict):
+                    continue
+                exp_id = e.get("expiration") or e.get("code") or e.get("expirationCode")
+                opt_pid = e.get("optionProductId") or e.get("productId") or pid
+                label = e.get("label") or e.get("name") or str(exp_id or "")
+                d_str = e.get("expirationDate") or e.get("lastTradeDate") or e.get("lastTrade") or ""
+                dt = parse_exp_date(d_str)
                 if exp_id:
-                    candidates.append((exp_date_str, pid, exp_id, label))
+                    days_left = (dt - now_utc).total_seconds() / 86400.0 if dt else 999.0
+                    if days_left >= -0.5:
+                        candidates.append((days_left, opt_pid, exp_id, label, d_str))
+
         if not candidates:
-            sample_keys = list(cats[0].keys())[:6] if isinstance(cats, list) and cats else str(type(cats))
-            return None, None, f"CME no expirations (keys={sample_keys})"
+            sample = list(items[0].keys())[:8] if items and isinstance(items[0], dict) else str(type(cal_data))
+            return None, None, f"CME Calendar({used_id}) 200 OK but no exp parsed (keys={sample})"
 
-        candidates.sort(key=lambda x: x[0] or "9999-99-99")
-        exp_date_str, pid, exp_id, label = candidates[0]
+        candidates.sort(key=lambda x: x[0])
+        days_left, opt_pid, exp_id, label, d_str = candidates[0]
 
-        q_url = f"https://www.cmegroup.com/CmeWS/mvc/Quotes/Option/{pid}/G/{exp_id}/ATM?optionProductId={pid}&strikeRange=ATM"
+        q_url = f"https://www.cmegroup.com/CmeWS/mvc/Quotes/Option/{opt_pid}/G/{exp_id}/ATM?optionProductId={opt_pid}&strikeRange=ATM"
         r2 = sess.get(q_url, headers=cme_headers, timeout=15)
         if r2.status_code != 200:
-            return None, None, f"CME Quotes({pid}/{exp_id}) HTTP {r2.status_code}"
+            return None, None, f"CME Quotes({opt_pid}/{exp_id}) HTTP {r2.status_code}"
         q_data = r2.json()
-        quotes = q_data.get("optionContractQuotes", [])
+        quotes = q_data.get("optionContractQuotes") or q_data.get("quotes") or []
         if not quotes:
-            return None, None, f"CME Quotes({pid}/{exp_id}) empty"
+            q_keys = list(q_data.keys())[:8] if isinstance(q_data, dict) else str(type(q_data))
+            return None, None, f"CME Quotes({opt_pid}/{exp_id}) empty (keys={q_keys})"
 
-        dte_days = 1.0
-        if exp_date_str:
-            try:
-                exp_dt = datetime.strptime(exp_date_str[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
-                diff = (exp_dt - datetime.now(timezone.utc)).total_seconds() / 86400.0
-                dte_days = max(diff + 0.75, 0.5)
-            except Exception:
-                dte_days = 1.0
+        dte_days = max(days_left + 0.75, 0.5) if days_left < 900 else 1.0
         T = dte_days / 365.0
 
         best_q = min(quotes, key=lambda q: abs((parse_cme_num(q.get("strikePrice")) or 0) - fut_price))
@@ -332,10 +365,11 @@ def get_cme_next_expiry_iv(symbol, fut_price):
                 iv = black76_iv(px, fut_price, K, T, is_call=is_call)
                 if iv and 3.0 < iv < 250.0:
                     ivs.append(iv)
+
         if ivs:
             atm_iv = round(sum(ivs) / len(ivs), 2)
-            return atm_iv, f"CME Direct ({exp_id} · {label})", f"OK (pid={pid}, exp={exp_id}, dte={dte_days:.2f}d)"
-        return None, None, f"CME Quotes OK but IV calc failed (pid={pid}, exp={exp_id}, K={K})"
+            return atm_iv, f"CME Direct ({exp_id} · {label})", f"OK (pid={opt_pid}, exp={exp_id}, dte={dte_days:.2f}d)"
+        return None, None, f"CME Quotes OK but IV calc failed (pid={opt_pid}, exp={exp_id}, K={K})"
     except Exception as e:
         return None, None, f"CME Error: {str(e)[:120]}"
 
