@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SmartART Quant Dashboard — COT Analytics</title>
+  <title>SmartART Quant Dashboard — Futures Expected Move & COT</title>
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
   <style>
     :root {
@@ -17,6 +17,7 @@
       --green: #22c55e;
       --red: #ef4444;
       --amber: #f59e0b;
+      --purple: #c084fc;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -50,11 +51,49 @@
       gap: 10px; margin-bottom: 16px;
     }
     .section-title { font-size: 1.1rem; font-weight: 700; }
+    .badge-group { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     .badge {
       background: var(--card-sub); border: 1px solid var(--border); color: var(--blue);
       padding: 4px 10px; border-radius: 6px; font-size: 0.8rem; font-weight: 600;
     }
+    .badge-muted { color: var(--muted); }
 
+    /* Expected Move Top Banner */
+    .em-hero {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px; background: #0f1523; border: 1px solid var(--border);
+      border-radius: 10px; padding: 14px 16px; margin-bottom: 16px;
+    }
+    .hero-label { font-size: 0.74rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .hero-val { font-size: 1.45rem; font-weight: 700; margin-top: 2px; color: #fff; }
+    .hero-sub { font-size: 0.78rem; color: var(--muted); margin-top: 2px; }
+
+    /* 3-Column SD Cards */
+    .grid-3 {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 14px; margin-bottom: 18px;
+    }
+    .sd-card {
+      background: var(--card-sub); border: 1px solid var(--border);
+      border-radius: 10px; padding: 14px 16px;
+    }
+    .sd-card.sd1 { border-top: 3px solid var(--blue); }
+    .sd-card.sd2 { border-top: 3px solid var(--amber); }
+    .sd-card.sd3 { border-top: 3px solid var(--purple); }
+    .sd-top { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 10px; }
+    .sd-tag { font-size: 0.82rem; font-weight: 700; letter-spacing: 0.04em; }
+    .sd-pts { font-size: 1.15rem; font-weight: 700; color: #fff; }
+    .sd-levels {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 10px;
+      padding-top: 10px; border-top: 1px solid var(--border);
+    }
+    .lvl-box { background: #0f1523; border-radius: 8px; padding: 8px 10px; }
+    .lvl-lbl { font-size: 0.7rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; }
+    .lvl-buy { color: var(--green); }
+    .lvl-sell { color: var(--red); }
+    .lvl-price { font-size: 1.05rem; font-weight: 700; color: #fff; margin-top: 2px; }
+
+    /* Standard Grids */
     .grid-4 {
       display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
       gap: 14px; margin-bottom: 14px;
@@ -84,8 +123,11 @@
     th, td { padding: 10px 12px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
     th:first-child, td:first-child { text-align: left; }
     th { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; background: #0f1523; }
-    tr.highlight-row { background: rgba(56, 189, 248, 0.08); font-weight: 600; }
+    tr.highlight-row { background: rgba(56, 189, 248, 0.12); font-weight: 600; }
+    tr.dte-row { cursor: pointer; transition: background 0.12s; }
+    tr.dte-row:hover { background: rgba(56, 189, 248, 0.07); }
     .sub-num { display: block; font-size: 0.76rem; }
+    .helper-note { font-size: 0.78rem; color: var(--muted); margin-top: 8px; }
 
     .conc-grid {
       display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
@@ -101,7 +143,7 @@
   <div class="container">
     <div class="header">
       <div>
-        <div class="title">CFTC COT Institutional Positioning</div>
+        <div class="title">SmartART Futures Quant Dashboard</div>
         <div class="subtitle" id="updatedAt">กำลังโหลดข้อมูล...</div>
       </div>
       <div class="tabs" id="assetTabs">
@@ -112,7 +154,106 @@
       </div>
     </div>
 
-    <!-- PART 1: QUANT EDGE STYLE SUMMARY -->
+    <!-- MODULE 2: FUTURES EXPECTED MOVE (1SD - 3SD & SESSION DTE) -->
+    <div class="section-box" id="emSection">
+      <div class="section-head">
+        <div class="section-title">Expected Move 1SD • 2SD • 3SD (Futures Only)</div>
+        <div class="badge-group">
+          <span class="badge" id="emDteBadge">DTE: 1.0 day</span>
+          <span class="badge badge-muted" id="emSourceBadge">Source: -</span>
+        </div>
+      </div>
+
+      <div class="em-hero">
+        <div>
+          <div class="hero-label">Futures Price</div>
+          <div class="hero-val" id="emFuturePrice">-</div>
+          <div class="hero-sub" id="emFutureChg">-</div>
+        </div>
+        <div>
+          <div class="hero-label">Implied Volatility (ATM IV)</div>
+          <div class="hero-val" id="emAtmIv" style="color:var(--blue)">-</div>
+          <div class="hero-sub" id="emIvSource">-</div>
+        </div>
+        <div>
+          <div class="hero-label">Selected Horizon (1SD Range)</div>
+          <div class="hero-val" id="emRangeSummary" style="color:var(--amber)">-</div>
+          <div class="hero-sub">คลิกแถวในตาราง DTE ด้านล่างเพื่อเปลี่ยนกรอบเวลา</div>
+        </div>
+      </div>
+
+      <div class="grid-3">
+        <div class="sd-card sd1">
+          <div class="sd-top">
+            <span class="sd-tag" style="color:var(--blue)">1SD (68% PROB)</span>
+            <span class="sd-pts" id="sd1Pts">±-</span>
+          </div>
+          <div class="sd-levels">
+            <div class="lvl-box">
+              <div class="lvl-lbl lvl-buy">FUTURE BUY</div>
+              <div class="lvl-price" id="sd1Buy">-</div>
+            </div>
+            <div class="lvl-box">
+              <div class="lvl-lbl lvl-sell">FUTURE SELL</div>
+              <div class="lvl-price" id="sd1Sell">-</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="sd-card sd2">
+          <div class="sd-top">
+            <span class="sd-tag" style="color:var(--amber)">2SD (95% PROB)</span>
+            <span class="sd-pts" id="sd2Pts">±-</span>
+          </div>
+          <div class="sd-levels">
+            <div class="lvl-box">
+              <div class="lvl-lbl lvl-buy">FUTURE BUY</div>
+              <div class="lvl-price" id="sd2Buy">-</div>
+            </div>
+            <div class="lvl-box">
+              <div class="lvl-lbl lvl-sell">FUTURE SELL</div>
+              <div class="lvl-price" id="sd2Sell">-</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="sd-card sd3">
+          <div class="sd-top">
+            <span class="sd-tag" style="color:var(--purple)">3SD (99.7% PROB)</span>
+            <span class="sd-pts" id="sd3Pts">±-</span>
+          </div>
+          <div class="sd-levels">
+            <div class="lvl-box">
+              <div class="lvl-lbl lvl-buy">FUTURE BUY</div>
+              <div class="lvl-price" id="sd3Buy">-</div>
+            </div>
+            <div class="lvl-box">
+              <div class="lvl-lbl lvl-sell">FUTURE SELL</div>
+              <div class="lvl-price" id="sd3Sell">-</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Session DTE</th>
+              <th>1SD (±)</th>
+              <th>2SD (±)</th>
+              <th>3SD (±)</th>
+              <th>Future Buy (1SD)</th>
+              <th>Future Sell (1SD)</th>
+            </tr>
+          </thead>
+          <tbody id="dteTableBody"></tbody>
+        </table>
+      </div>
+      <div class="helper-note">* คอลัมน์ Future Buy / Future Sell ในตารางอ้างอิงกรอบ 1SD | คลิกเลือกแถว DTE เพื่ออัปเดตการ์ด 1SD–3SD ด้านบน</div>
+    </div>
+
+    <!-- MODULE 1 PART 1: QUANT EDGE STYLE COT SUMMARY -->
     <div class="section-box">
       <div class="section-head">
         <div>
@@ -137,7 +278,7 @@
         </div>
         <div class="stat-card">
           <div class="stat-label">Spread Position</div>
-          <div class="stat-val" id="cardSpread" style="color:#c084fc">-</div>
+          <div class="stat-val" id="cardSpread" style="color:var(--purple)">-</div>
         </div>
       </div>
 
@@ -153,7 +294,7 @@
       </div>
     </div>
 
-    <!-- PART 2: CME QUIKSTRIKE SUPPLEMENTAL BREAKDOWN -->
+    <!-- MODULE 1 PART 2: CME QUIKSTRIKE SUPPLEMENTAL BREAKDOWN -->
     <div class="section-box">
       <div class="section-head">
         <div class="section-title">CME QuikStrike COT — Trader Segment Breakdown & Concentration</div>
@@ -183,11 +324,20 @@
 
   <script>
     const DATA_URL = "https://raw.githubusercontent.com/smartart69/options-dashboard/main/cot_data.json";
+    const DECIMALS = { GC: 2, ES: 2, NQ: 2, YM: 0 };
     let globalData = null;
     let currentSym = "GC";
+    let selectedDte = 1.0;
     let chartInstance = null;
 
     const fmt = (n) => Number(n || 0).toLocaleString("en-US");
+    const fmtPrice = (n, sym) => {
+      const dec = DECIMALS[sym] ?? 2;
+      return Number(n || 0).toLocaleString("en-US", {
+        minimumFractionDigits: dec,
+        maximumFractionDigits: dec,
+      });
+    };
     const fmtChg = (n) => {
       const val = Number(n || 0);
       if (val > 0) return `<span class="pos">+${fmt(val)} ▲</span>`;
@@ -195,8 +345,63 @@
       return `<span class="neu">0</span>`;
     };
 
+    function renderExpectedMove(sym) {
+      const em = globalData && globalData.expected_move && globalData.expected_move[sym];
+      const sec = document.getElementById("emSection");
+      if (!em) {
+        sec.style.display = "none";
+        return;
+      }
+      sec.style.display = "block";
+
+      const grid = em.dte_grid || [];
+      const activeRow = grid.find((r) => Number(r.dte) === Number(selectedDte)) || em.daily_1d || grid[0];
+
+      document.getElementById("emDteBadge").textContent = `DTE: ${Number(activeRow.dte).toFixed(1)} day`;
+      document.getElementById("emSourceBadge").textContent = `${em.price_source} · ${em.iv_source}`;
+      document.getElementById("emFuturePrice").textContent = fmtPrice(em.future_price, sym);
+
+      const chg = Number(em.future_chg_pct || 0);
+      const chgClass = chg > 0 ? "pos" : chg < 0 ? "neg" : "neu";
+      const chgSign = chg > 0 ? "+" : "";
+      document.getElementById("emFutureChg").innerHTML = `24h Change: <span class="${chgClass}">${chgSign}${chg.toFixed(2)}%</span>`;
+
+      document.getElementById("emAtmIv").textContent = `${Number(em.atm_iv).toFixed(2)}%`;
+      document.getElementById("emIvSource").textContent = `Index Source: ${em.iv_source}`;
+      document.getElementById("emRangeSummary").textContent = `${fmtPrice(activeRow.buy_1sd, sym)} – ${fmtPrice(activeRow.sell_1sd, sym)}`;
+
+      document.getElementById("sd1Pts").textContent = `±${fmtPrice(activeRow.sd1, sym)}`;
+      document.getElementById("sd1Buy").textContent = fmtPrice(activeRow.buy_1sd, sym);
+      document.getElementById("sd1Sell").textContent = fmtPrice(activeRow.sell_1sd, sym);
+
+      document.getElementById("sd2Pts").textContent = `±${fmtPrice(activeRow.sd2, sym)}`;
+      document.getElementById("sd2Buy").textContent = fmtPrice(activeRow.buy_2sd, sym);
+      document.getElementById("sd2Sell").textContent = fmtPrice(activeRow.sell_2sd, sym);
+
+      document.getElementById("sd3Pts").textContent = `±${fmtPrice(activeRow.sd3, sym)}`;
+      document.getElementById("sd3Buy").textContent = fmtPrice(activeRow.buy_3sd, sym);
+      document.getElementById("sd3Sell").textContent = fmtPrice(activeRow.sell_3sd, sym);
+
+      const tbody = document.getElementById("dteTableBody");
+      tbody.innerHTML = grid.map((r) => {
+        const isSelected = Number(r.dte) === Number(activeRow.dte);
+        return `
+          <tr class="dte-row ${isSelected ? "highlight-row" : ""}" data-dte="${r.dte}">
+            <td><strong>${Number(r.dte).toFixed(1)}</strong> ${isSelected ? '<span style="color:var(--blue);font-size:0.74rem;margin-left:4px;">ACTIVE</span>' : ""}</td>
+            <td>±${fmtPrice(r.sd1, sym)}</td>
+            <td>±${fmtPrice(r.sd2, sym)}</td>
+            <td>±${fmtPrice(r.sd3, sym)}</td>
+            <td style="color:var(--green);font-weight:600;">${fmtPrice(r.buy_1sd, sym)}</td>
+            <td style="color:var(--red);font-weight:600;">${fmtPrice(r.sell_1sd, sym)}</td>
+          </tr>
+        `;
+      }).join("");
+    }
+
     function render(sym) {
       if (!globalData) return;
+      renderExpectedMove(sym);
+
       const hist = globalData.cot[sym] || [];
       const detail = (globalData.cot_detail && globalData.cot_detail[sym]) || null;
       if (!hist.length) return;
@@ -303,7 +508,15 @@
       document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
       e.target.classList.add("active");
       currentSym = e.target.dataset.sym;
+      selectedDte = 1.0;
       render(currentSym);
+    });
+
+    document.getElementById("dteTableBody").addEventListener("click", (e) => {
+      const row = e.target.closest("tr.dte-row");
+      if (!row) return;
+      selectedDte = parseFloat(row.dataset.dte);
+      renderExpectedMove(currentSym);
     });
 
     fetch(`${DATA_URL}?t=${Date.now()}`)
