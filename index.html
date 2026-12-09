@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SmartART Quant Dashboard</title>
+  <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js"></script>
+  <style>
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { margin: 0; background: #0d1117; color: #e6edf3; padding: 20px; }
+    .container { max-width: 1100px; margin: 0 auto; }
+    .header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 20px; padding-bottom: 16px; border-bottom: 1px solid #30363d; }
+    .title { font-size: 20px; font-weight: 700; }
+    .subtitle { font-size: 13px; color: #8b949e; margin-top: 4px; }
+    .tabs { display: flex; gap: 8px; }
+    .tab-btn { background: #161b22; color: #c9d1d9; border: 1px solid #30363d; padding: 8px 18px; border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 14px; }
+    .tab-btn:hover { background: #21262d; }
+    .tab-btn.active { background: #238636; color: #fff; border-color: #2ea043; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; margin-bottom: 20px; }
+    .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 16px; }
+    .card-label { font-size: 12px; color: #8b949e; text-transform: uppercase; margin-bottom: 6px; }
+    .card-val { font-size: 24px; font-weight: 700; }
+    .green { color: #3fb950; }
+    .red { color: #f85149; }
+    .blue { color: #58a6ff; }
+    .chart-box { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 16px; }
+    #cotChart { width: 100%; height: 420px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div>
+        <div class="title">CFTC COT Institutional Positioning</div>
+        <div class="subtitle" id="updatedTime">กำลังโหลดข้อมูล...</div>
+      </div>
+      <div class="tabs">
+        <button class="tab-btn active" onclick="selectAsset('GC', this)">GC (Gold)</button>
+        <button class="tab-btn" onclick="selectAsset('ES', this)">ES (S&P 500)</button>
+        <button class="tab-btn" onclick="selectAsset('NQ', this)">NQ (Nasdaq)</button>
+        <button class="tab-btn" onclick="selectAsset('YM', this)">YM (Dow)</button>
+      </div>
+    </div>
+
+    <div class="cards">
+      <div class="card">
+        <div class="card-label">Long Position</div>
+        <div class="card-val green" id="valLong">-</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Short Position</div>
+        <div class="card-val red" id="valShort">-</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Net Position</div>
+        <div class="card-val blue" id="valNet">-</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Report Date</div>
+        <div class="card-val" style="font-size: 20px;" id="valDate">-</div>
+      </div>
+    </div>
+
+    <div class="chart-box">
+      <div id="cotChart"></div>
+    </div>
+  </div>
+
+  <script>
+    let allData = null;
+    const chart = echarts.init(document.getElementById('cotChart'));
+
+    async function loadData() {
+      try {
+        const res = await fetch('./cot_data.json?t=' + Date.now());
+        allData = await res.json();
+        document.getElementById('updatedTime').innerText = 'อัปเดตล่าสุด: ' + allData.updated_at;
+        renderAsset('GC');
+      } catch (err) {
+        document.getElementById('updatedTime').innerText = 'ยังโหลดข้อมูลไม่สำเร็จ: ' + err.message;
+      }
+    }
+
+    function renderAsset(symbol) {
+      if (!allData || !allData.cot[symbol]) return;
+      const list = allData.cot[symbol];
+      const latest = list[list.length - 1];
+
+      document.getElementById('valLong').innerText = latest.long.toLocaleString();
+      document.getElementById('valShort').innerText = latest.short.toLocaleString();
+      document.getElementById('valNet').innerText = (latest.net >= 0 ? '+' : '') + latest.net.toLocaleString();
+      document.getElementById('valDate').innerText = latest.date;
+
+      chart.setOption({
+        tooltip: { trigger: 'axis' },
+        legend: { data: ['Long', 'Short', 'Net'], textStyle: { color: '#c9d1d9' } },
+        grid: { left: 60, right: 30, top: 45, bottom: 30 },
+        xAxis: {
+          type: 'category',
+          data: list.map(d => d.date),
+          axisLabel: { color: '#8b949e' }
+        },
+        yAxis: {
+          type: 'value',
+          splitLine: { lineStyle: { color: '#21262d' } },
+          axisLabel: { color: '#8b949e' }
+        },
+        series: [
+          { name: 'Long', type: 'line', smooth: true, data: list.map(d => d.long), itemStyle: { color: '#3fb950' } },
+          { name: 'Short', type: 'line', smooth: true, data: list.map(d => d.short), itemStyle: { color: '#f85149' } },
+          { name: 'Net', type: 'bar', barMaxWidth: 20, data: list.map(d => d.net), itemStyle: { color: 'rgba(88, 166, 255, 0.35)' } }
+        ]
+      });
+    }
+
+    function selectAsset(symbol, btn) {
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      renderAsset(symbol);
+    }
+
+    window.addEventListener('resize', () => chart.resize());
+    loadData();
+  </script>
+</body>
+</html>
