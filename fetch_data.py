@@ -1,7 +1,7 @@
 import json
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 ASSETS = {
     "GC": {"code": "088691", "type": "disagg"},
@@ -41,10 +41,11 @@ def get_cot(symbol):
     return history
 
 if __name__ == "__main__":
+    thai_tz = timezone(timedelta(hours=7))
     output = {
-        "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+        "updated_at": datetime.now(thai_tz).strftime("%Y-%m-%d %H:%M น. (เวลาไทย)"),
         "cot": {sym: get_cot(sym) for sym in ASSETS},
     }
     with open("cot_data.json", "w", encoding="utf-8") as f:
-        json.dump(output, f, indent=2)
+        json.dump(output, f, indent=2, ensure_ascii=False)
     print("Saved cot_data.json successfully!")
