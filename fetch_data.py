@@ -2,17 +2,15 @@ import csv
 import io
 import json
 import math
-import re
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 try:
-    from curl_cffi import requests as cffi_requests
+    import yfinance as yf
 except ImportError:
-    cffi_requests = None
-
-OCC_RE = re.compile(r"^([A-Z0-9]+?)(\d{6})([CP])(\d{8})$")
+    yf = None
 
 ASSETS = {
     "GC": {
@@ -20,7 +18,7 @@ ASSETS = {
         "type": "disagg",
         "tv_sym": "COMEX:GC1!",
         "yf_fut": "GC=F",
-        "cboe_opt": ["GLD"],
+        "yf_opt": "GLD",
         "tv_iv": ["CBOE:GVZ", "TVC:GVZ"],
         "yf_iv": "^GVZ",
         "cboe_csv": "GVZ_History.csv",
@@ -32,7 +30,7 @@ ASSETS = {
         "type": "tff",
         "tv_sym": "CME_MINI:ES1!",
         "yf_fut": "ES=F",
-        "cboe_opt": ["_SPX", "SPY"],
+        "yf_opt": "SPY",
         "tv_iv": ["CBOE:VIX", "TVC:VIX"],
         "yf_iv": "^VIX",
         "cboe_csv": "VIX_History.csv",
@@ -44,7 +42,7 @@ ASSETS = {
         "type": "tff",
         "tv_sym": "CME_MINI:NQ1!",
         "yf_fut": "NQ=F",
-        "cboe_opt": ["_NDX", "QQQ"],
+        "yf_opt": "QQQ",
         "tv_iv": ["CBOE:VXN", "TVC:VXN"],
         "yf_iv": "^VXN",
         "cboe_csv": "VXN_History.csv",
@@ -56,7 +54,7 @@ ASSETS = {
         "type": "tff",
         "tv_sym": "CBOT_MINI:YM1!",
         "yf_fut": "YM=F",
-        "cboe_opt": ["DIA"],
+        "yf_opt": "DIA",
         "tv_iv": ["CBOE:VXD", "TVC:VXD"],
         "yf_iv": "^VXD",
         "cboe_csv": "VXD_History.csv",
@@ -233,80 +231,106 @@ def get_futures_price(symbol):
         return 0.0, 0.0, "Unavailable"
 
 
-def fetch_cboe_json(ticker):
-    url = f"https://cdn.cboe.com/api/global/delayed_quotes/options/{ticker}.json"
+def _pick_opt_price(row):
+    bid = float(row.get("bid") or 0.0)
+    ask = float(row.get("ask") or 0.0)
+    last = float(row.get("lastPrice") or 0.0)
+    if bid > 0 and ask > 0 and ask >= bid:
+        return 0.5 * (bid + ask), "mid"
+    if last > 0:
+        return last, "last"
+    return 0.0, "none"
+
+
+def get_yfinance_straddle_iv(symbol):
+    """Derive annualized Next-Expiry ATM IV from ETF ATM Straddle via yfinance."""
+    if yf is None:
+        return None, None, "yfinance not installed"
+
+    ticker_sym = ASSETS[symbol]["yf_opt"]
+    ny_tz = ZoneInfo("America/New_York")
+    now_ny = datetime.now(ny_tz)
+
     try:
-        return http_get_json(url, timeout=20)
-    except Exception:
-        if cffi_requests is not None:
-            r = cffi_requests.get(url, impersonate="chrome124", timeout=20)
-            if r.status_code == 200:
-                return r.json()
-        raise
-
-
-def get_cboe_next_expiry_iv(symbol):
-    cfg = ASSETS[symbol]
-    now_et = datetime.now(timezone(timedelta(hours=-5)))
-    today_yymmdd = now_et.strftime("%y%m%d")
-    notes = []
-
-    for ticker in cfg["cboe_opt"]:
+        tk = yf.Ticker(ticker_sym)
+        spot = 0.0
         try:
-            payload = fetch_cboe_json(ticker)
-            data = payload.get("data") or {}
-            spot = float(data.get("current_price") or data.get("close") or 0.0)
-            options = data.get("options") or []
-            if spot <= 0 or not options:
-                notes.append(f"{ticker}:empty")
+            spot = float(tk.fast_info.get("lastPrice") or tk.fast_info.get("previousClose") or 0.0)
+        except Exception:
+            pass
+        if spot <= 0:
+            hist = tk.history(period="5d")
+            if not hist.empty:
+                spot = float(hist["Close"].iloc[-1])
+        if spot <= 0:
+            return None, None, f"{ticker_sym}: no spot price"
+
+        exps = list(tk.options or [])
+        if not exps:
+            return None, None, f"{ticker_sym}: no option expirations"
+
+        notes = []
+        for exp_str in exps[:4]:
+            exp_dt = datetime.strptime(exp_str, "%Y-%m-%d").replace(hour=16, minute=0, tzinfo=ny_tz)
+            hours_left = (exp_dt - now_ny).total_seconds() / 3600.0
+            # Skip already-expired or final 2 hours of 0DTE to avoid distortion
+            if hours_left < 2.0:
                 continue
 
-            by_exp = {}
-            for opt in options:
-                occ = str(opt.get("option") or "")
-                m = OCC_RE.match(occ)
-                if not m:
-                    continue
-                _, exp_yymmdd, cp, strike_raw = m.groups()
-                if exp_yymmdd < today_yymmdd:
-                    continue
-                iv_raw = opt.get("iv")
-                if iv_raw is None:
-                    continue
-                iv_val = float(iv_raw)
-                if iv_val <= 0:
-                    continue
-                iv_pct = iv_val * 100.0 if iv_val < 5.0 else iv_val
-                if not (3.0 < iv_pct < 250.0):
-                    continue
-                strike = int(strike_raw) / 1000.0
-                by_exp.setdefault(exp_yymmdd, []).append((strike, cp, iv_pct))
+            dte_days = hours_left / 24.0
+            T = dte_days / 365.0
 
-            if not by_exp:
-                notes.append(f"{ticker}:no_valid_iv")
+            chain = tk.option_chain(exp_str)
+            calls = chain.calls
+            puts = chain.puts
+            if calls.empty or puts.empty:
+                notes.append(f"{exp_str}:empty")
                 continue
 
-            for exp_yymmdd in sorted(by_exp.keys())[:3]:
-                rows = by_exp[exp_yymmdd]
-                # Find strike closest to spot price
-                best_k = min(rows, key=lambda x: abs(x[0] - spot))[0]
-                atm_ivs = [r[2] for r in rows if abs(r[0] - best_k) < 1e-6]
-                if not atm_ivs:
-                    continue
-                atm_iv = round(sum(atm_ivs) / len(atm_ivs), 2)
-                exp_iso = f"20{exp_yymmdd[:2]}-{exp_yymmdd[2:4]}-{exp_yymmdd[4:6]}"
-                clean_t = ticker.lstrip("_")
+            common_strikes = sorted(set(calls["strike"]).intersection(set(puts["strike"])))
+            if not common_strikes:
+                notes.append(f"{exp_str}:no_common_K")
+                continue
+
+            best_k = min(common_strikes, key=lambda k: abs(float(k) - spot))
+            c_row = calls[calls["strike"] == best_k].iloc[0]
+            p_row = puts[puts["strike"] == best_k].iloc[0]
+
+            c_px, c_src = _pick_opt_price(c_row)
+            p_px, p_src = _pick_opt_price(p_row)
+            straddle = c_px + p_px
+            extrinsic = straddle - abs(spot - float(best_k))
+
+            # Exact BS ATM straddle relation: Extrinsic = S * sigma * sqrt(2*T / pi)
+            if c_px > 0 and p_px > 0 and extrinsic > 0:
+                iv_pct = (extrinsic / (spot * math.sqrt(2.0 * T / math.pi))) * 100.0
+                if 5.0 < iv_pct < 180.0:
+                    return (
+                        round(iv_pct, 2),
+                        f"{ticker_sym} Straddle ({exp_str})",
+                        f"OK ({ticker_sym}, exp={exp_str}, dte={dte_days:.2f}d, spot={spot:.2f}, K={best_k:g}, straddle={straddle:.2f} [{c_src}/{p_src}])",
+                    )
+
+            # Backup: average valid Yahoo IV at ATM strike if price was missing
+            yf_ivs = []
+            for r in (c_row, p_row):
+                v = float(r.get("impliedVolatility") or 0.0)
+                v_pct = v * 100.0 if v < 5.0 else v
+                if 5.0 < v_pct < 180.0:
+                    yf_ivs.append(v_pct)
+            if yf_ivs:
+                iv_pct = sum(yf_ivs) / len(yf_ivs)
                 return (
-                    atm_iv,
-                    f"Cboe {clean_t} ({exp_iso})",
-                    f"OK ({ticker}, exp={exp_iso}, spot={spot:.2f}, K={best_k:g}, n={len(atm_ivs)})",
+                    round(iv_pct, 2),
+                    f"{ticker_sym} ATM IV ({exp_str})",
+                    f"OK-YF-IV ({ticker_sym}, exp={exp_str}, dte={dte_days:.2f}d, K={best_k:g})",
                 )
 
-            notes.append(f"{ticker}:no_atm")
-        except Exception as e:
-            notes.append(f"{ticker}:{str(e)[:60]}")
+            notes.append(f"{exp_str}:invalid_straddle")
 
-    return None, None, " | ".join(notes) or "Cboe failed"
+        return None, None, f"{ticker_sym}: " + (", ".join(notes) or "no valid expiry")
+    except Exception as e:
+        return None, None, f"{ticker_sym} Err: {str(e)[:120]}"
 
 
 def get_fallback_iv(symbol):
@@ -348,13 +372,13 @@ def build_expected_move(symbol):
     dec = cfg["decimals"]
     price, chg_pct, price_src = get_futures_price(symbol)
 
-    cboe_iv, cboe_src, cboe_status = get_cboe_next_expiry_iv(symbol)
-    if cboe_iv:
-        atm_iv, iv_src = cboe_iv, cboe_src
+    yf_iv, yf_src, yf_status = get_yfinance_straddle_iv(symbol)
+    if yf_iv:
+        atm_iv, iv_src = yf_iv, yf_src
     else:
         atm_iv, iv_src = get_fallback_iv(symbol)
 
-    print(f"[{symbol}] Price={price} | IV={atm_iv}% ({iv_src}) | Cboe_Status={cboe_status}")
+    print(f"[{symbol}] Price={price} | IV={atm_iv}% ({iv_src}) | YF_Status={yf_status}")
 
     def calc_levels(dte):
         sd1 = price * (atm_iv / 100.0) * math.sqrt(dte / 365.0)
@@ -380,7 +404,7 @@ def build_expected_move(symbol):
         "price_source": price_src,
         "atm_iv": atm_iv,
         "iv_source": iv_src,
-        "cboe_status": cboe_status,
+        "yf_status": yf_status,
         "daily_1d": calc_levels(1.0),
         "dte_grid": [calc_levels(d) for d in dte_steps],
     }
