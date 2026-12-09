@@ -1,3 +1,5 @@
+import csv
+import io
 import json
 import math
 import urllib.parse
@@ -9,40 +11,44 @@ ASSETS = {
         "code": "088691",
         "type": "disagg",
         "tv_sym": "COMEX:GC1!",
-        "fb_sym": "GC",
         "yf_fut": "GC=F",
-        "iv_etf": "GLD",
-        "cboe_sym": None,
+        "tv_iv": ["CBOE:GVZ", "TVC:GVZ"],
+        "yf_iv": "^GVZ",
+        "cboe_csv": "GVZ_History.csv",
+        "iv_label": "GVZ",
         "decimals": 2,
     },
     "ES": {
         "code": "13874A",
         "type": "tff",
         "tv_sym": "CME_MINI:ES1!",
-        "fb_sym": "ES",
         "yf_fut": "ES=F",
-        "iv_etf": "SPY",
-        "cboe_sym": "_SPX",
+        "tv_iv": ["CBOE:VIX", "TVC:VIX"],
+        "yf_iv": "^VIX",
+        "cboe_csv": "VIX_History.csv",
+        "iv_label": "VIX",
         "decimals": 2,
     },
     "NQ": {
         "code": "209742",
         "type": "tff",
         "tv_sym": "CME_MINI:NQ1!",
-        "fb_sym": "NQ",
         "yf_fut": "NQ=F",
-        "iv_etf": "QQQ",
-        "cboe_sym": "_NDX",
+        "tv_iv": ["CBOE:VXN", "TVC:VXN"],
+        "yf_iv": "^VXN",
+        "cboe_csv": "VXN_History.csv",
+        "iv_label": "VXN",
         "decimals": 2,
     },
     "YM": {
         "code": "124603",
         "type": "tff",
         "tv_sym": "CBOT_MINI:YM1!",
-        "fb_sym": "YM",
         "yf_fut": "YM=F",
-        "iv_etf": "DIA",
-        "cboe_sym": "_DJX",
+        "tv_iv": ["CBOE:VXD", "TVC:VXD"],
+        "yf_iv": "^VXD",
+        "cboe_csv": "VXD_History.csv",
+        "iv_label": "VXD",
         "decimals": 0,
     },
 }
@@ -53,10 +59,14 @@ HEADERS = {
 }
 
 
-def http_get_json(url, timeout=15):
+def http_get_text(url, timeout=15):
     req = urllib.request.Request(url, headers=HEADERS)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        return resp.read().decode("utf-8")
+
+
+def http_get_json(url, timeout=15):
+    return json.loads(http_get_text(url, timeout=timeout))
 
 
 def http_post_json(url, payload, timeout=15):
@@ -86,7 +96,7 @@ def parse_groups(curr, prev, asset_type, total_oi):
     if asset_type == "disagg":
         specs = [
             ("Producer / Merchant", ["prod_merc_positions_long_all", "prod_merc_positions_long"], ["prod_merc_positions_short_all", "prod_merc_positions_short"], None),
-            ("Swap Dealers", ["swap_positions_long_all", "swap_positions_long"], ["swap_positions_short_all", "swap_positions_short"], ["swap_positions_spread_all", "swap_positions_spread"]),
+            ("Swap Dealers", ["swap_positions_long_all", "swap_positions_long"], ["swap__positions_short_all", "swap_positions_short_all", "swap_positions_short"], ["swap__positions_spread_all", "swap_positions_spread_all", "swap_positions_spread"]),
             ("Managed Money", ["m_money_positions_long_all", "m_money_positions_long"], ["m_money_positions_short_all", "m_money_positions_short"], ["m_money_positions_spread_all", "m_money_positions_spread"]),
             ("Other Reportables", ["other_rept_positions_long_all", "other_rept_positions_long"], ["other_rept_positions_short_all", "other_rept_positions_short"], ["other_rept_positions_spread_all", "other_rept_positions_spread"]),
             ("Non-Reportables", ["nonrept_positions_long_all", "nonrept_positions_long"], ["nonrept_positions_short_all", "nonrept_positions_short"], None),
@@ -223,43 +233,45 @@ def get_futures_price(symbol):
 
 def get_atm_iv(symbol):
     cfg = ASSETS[symbol]
-    # 1. Try CBOE Delayed Options for Index Futures (ES, NQ, YM)
-    if cfg["cboe_sym"]:
+    label = cfg["iv_label"]
+
+    # 1. Primary: TradingView Global Scanner (CBOE Volatility Indices: GVZ, VIX, VXN, VXD)
+    for endpoint in ("https://scanner.tradingview.com/global/scan", "https://scanner.tradingview.com/america/scan"):
         try:
-            c_url = f"https://cdn.cboe.com/api/global/delayed_quotes/options/{cfg['cboe_sym']}.json"
-            c_data = http_get_json(c_url, timeout=15)
-            spot = float(c_data["data"]["current_price"])
-            opts = c_data["data"].get("options", [])
-            best_iv = None
-            best_dist = 1e12
-            for o in opts:
-                iv = o.get("iv")
-                opt_code = o.get("option", "")
-                if not iv or iv <= 0:
-                    continue
-                # Extract strike from OCC symbol (last 8 digits / 1000)
-                strike = int(opt_code[-8:]) / 1000.0
-                dist = abs(strike - spot)
-                if dist < best_dist:
-                    best_dist = dist
-                    best_iv = float(iv) * 100.0
-            if best_iv and best_iv > 0:
-                return round(best_iv, 2), f"CBOE ({cfg['cboe_sym'].lstrip('_')})"
+            res = http_post_json(
+                endpoint,
+                {"symbols": {"tickers": cfg["tv_iv"]}, "columns": ["close"]},
+                timeout=12,
+            )
+            for item in res.get("data", []):
+                d = item.get("d") or []
+                if d and d[0] is not None and float(d[0]) > 0:
+                    return round(float(d[0]), 2), f"TradingView ({label})"
         except Exception:
             pass
 
-    # 2. Yahoo Options Chain ATM IV (GLD for GC, or backup for indices)
+    # 2. Backup 1: Yahoo Finance v8 Chart API (^GVZ, ^VIX, ^VXN, ^VXD)
     try:
-        o_url = f"https://query1.finance.yahoo.com/v7/finance/options/{cfg['iv_etf']}"
-        o_data = http_get_json(o_url, timeout=12)
-        res = o_data["optionChain"]["result"][0]
-        spot = float(res["quote"]["regularMarketPrice"])
-        calls = res["options"][0].get("calls", [])
-        if calls:
-            atm_call = min(calls, key=lambda c: abs(float(c["strike"]) - spot))
-            iv_pct = float(atm_call.get("impliedVolatility", 0)) * 100.0
-            if iv_pct > 0:
-                return round(iv_pct, 2), f"Yahoo Options ({cfg['iv_etf']})"
+        y_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(cfg['yf_iv'])}?interval=1d&range=5d"
+        y_data = http_get_json(y_url, timeout=12)
+        meta = y_data["chart"]["result"][0]["meta"]
+        val = float(meta.get("regularMarketPrice") or meta.get("chartPreviousClose") or 0)
+        if val > 0:
+            return round(val, 2), f"Yahoo ({label})"
+    except Exception:
+        pass
+
+    # 3. Backup 2: CBOE Official Daily History CSV
+    try:
+        c_url = f"https://cdn.cboe.com/api/global/us_indices/daily_prices/{cfg['cboe_csv']}"
+        text = http_get_text(c_url, timeout=15)
+        rows = list(csv.DictReader(io.StringIO(text)))
+        for row in reversed(rows):
+            close_val = row.get("CLOSE") or row.get("Close") or ""
+            if close_val.strip():
+                val = float(close_val)
+                if val > 0:
+                    return round(val, 2), f"CBOE CSV ({label})"
     except Exception:
         pass
 
