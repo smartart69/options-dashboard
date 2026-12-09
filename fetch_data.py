@@ -58,8 +58,8 @@ ASSETS = {
         "type": "tff",
         "tv_sym": "CBOT_MINI:YM1!",
         "yf_fut": "YM=F",
-        "cme_cal_ids": [141, 142, 436, 124603],
-        "cme_quote_pids": [142, 141],
+        "cme_cal_ids": [142, 436, 141],
+        "cme_quote_pids": [142, 436, 141],
         "tv_iv": ["CBOE:VXD", "TVC:VXD"],
         "yf_iv": "^VXD",
         "cboe_csv": "VXD_History.csv",
@@ -343,7 +343,7 @@ def get_cme_next_expiry_iv(symbol, fut_price):
         return None, None, "curl_cffi not installed"
     cfg = ASSETS[symbol]
     cme_headers = {
-        "Referer": "https://www.cmegroup.com/markets/metals/precious/gold.quotes.options.html",
+        "Referer": "https://www.cmegroup.com/",
         "Accept": "application/json, text/plain, */*",
         "Accept-Language": "en-US,en;q=0.9",
     }
@@ -387,31 +387,37 @@ def get_cme_next_expiry_iv(symbol, fut_price):
         candidates.sort(key=lambda x: x[0])
 
         last_err = ""
+        statuses_seen = []
         for days_left, prod_code, label in candidates[:2]:
             exp_codes = build_exp_candidates(prod_code)
             dte_days = max(days_left + 0.75, 0.5) if days_left < 900 else 1.0
             for pid in cfg["cme_quote_pids"]:
-                for exp_code in exp_codes:
+                for exp_code in exp_codes[:2]:
                     url_variants = [
-                        f"https://www.cmegroup.com/CmeWS/mvc/Quotes/Option/{pid}/G/{exp_code}/ATM?optionProductId={pid}&expiration={exp_code}&strikeRange=ATM",
-                        f"https://www.cmegroup.com/CmeWS/mvc/Quotes/Option/{pid}/G/{exp_code}/ALL?optionProductId={pid}&expiration={exp_code}&strikeRange=ALL",
+                        f"https://www.cmegroup.com/CmeWS/mvc/Quotes/Option/Chain/{pid}/{exp_code}?strikeRange=ATM",
+                        f"https://www.cmegroup.com/CmeWS/mvc/Options/Quote/{pid}/{exp_code}?strikeRange=ATM",
+                        f"https://www.cmegroup.com/CmeWS/mvc/Quotes/Option/{pid}/G/{exp_code}/ATM?optionProductId={pid}&strikeRange=ATM",
                     ]
                     for q_url in url_variants:
                         r2 = sess.get(q_url, headers=cme_headers, timeout=15)
+                        tag = q_url.split("/CmeWS/mvc/")[1].split("?")[0]
+                        if len(statuses_seen) < 6:
+                            statuses_seen.append(f"{tag}:{r2.status_code}")
                         if r2.status_code != 200:
-                            last_err = f"Quotes({pid}/{exp_code}) HTTP {r2.status_code}"
+                            last_err = f"{tag} HTTP {r2.status_code}"
                             continue
                         try:
                             q_data = r2.json()
                         except Exception:
-                            last_err = f"Quotes({pid}/{exp_code}) non-JSON"
+                            last_err = f"{tag} non-JSON"
                             continue
                         iv_val, K, reason = extract_iv_from_quotes(q_data, fut_price, dte_days)
                         if iv_val:
-                            return iv_val, f"CME Direct ({prod_code} · {label})", f"OK (pid={pid}, exp={exp_code}, dte={dte_days:.2f}d, K={K})"
-                        last_err = f"Quotes({pid}/{exp_code}) {reason}"
+                            return iv_val, f"CME Direct ({prod_code} · {label})", f"OK ({tag}, dte={dte_days:.2f}d, K={K})"
+                        q_keys = list(q_data.keys())[:5] if isinstance(q_data, dict) else type(q_data).__name__
+                        last_err = f"{tag} {reason} keys={q_keys}"
 
-        return None, None, f"Cal OK ({prod_code}, {days_left:.1f}d) -> {last_err}"
+        return None, None, f"{prod_code}({days_left:.1f}d) [{', '.join(statuses_seen[:4])}] {last_err}"
     except Exception as e:
         return None, None, f"CME Error: {str(e)[:120]}"
 
@@ -498,16 +504,3 @@ if __name__ == "__main__":
     cot_history, cot_detail, expected_move = {}, {}, {}
     for sym in ASSETS:
         h, d = get_cot(sym)
-        cot_history[sym] = h
-        cot_detail[sym] = d
-        expected_move[sym] = build_expected_move(sym)
-
-    output = {
-        "updated_at": datetime.now(thai_tz).strftime("%Y-%m-%d %H:%M น. (เวลาไทย)"),
-        "cot": cot_history,
-        "cot_detail": cot_detail,
-        "expected_move": expected_move,
-    }
-    with open("cot_data.json", "w", encoding="utf-8") as f:
-        json.dump(output, f, indent=2, ensure_ascii=False)
-    print("Saved cot_data.json successfully!")
