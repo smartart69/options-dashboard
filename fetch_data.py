@@ -6,12 +6,18 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
+try:
+    from curl_cffi import requests as cffi_requests
+except ImportError:
+    cffi_requests = None
+
 ASSETS = {
     "GC": {
         "code": "088691",
         "type": "disagg",
         "tv_sym": "COMEX:GC1!",
         "yf_fut": "GC=F",
+        "cme_prod_id": 437,
         "tv_iv": ["CBOE:GVZ", "TVC:GVZ"],
         "yf_iv": "^GVZ",
         "cboe_csv": "GVZ_History.csv",
@@ -23,6 +29,7 @@ ASSETS = {
         "type": "tff",
         "tv_sym": "CME_MINI:ES1!",
         "yf_fut": "ES=F",
+        "cme_prod_id": 133,
         "tv_iv": ["CBOE:VIX", "TVC:VIX"],
         "yf_iv": "^VIX",
         "cboe_csv": "VIX_History.csv",
@@ -34,6 +41,7 @@ ASSETS = {
         "type": "tff",
         "tv_sym": "CME_MINI:NQ1!",
         "yf_fut": "NQ=F",
+        "cme_prod_id": 146,
         "tv_iv": ["CBOE:VXN", "TVC:VXN"],
         "yf_iv": "^VXN",
         "cboe_csv": "VXN_History.csv",
@@ -45,6 +53,7 @@ ASSETS = {
         "type": "tff",
         "tv_sym": "CBOT_MINI:YM1!",
         "yf_fut": "YM=F",
+        "cme_prod_id": 141,
         "tv_iv": ["CBOE:VXD", "TVC:VXD"],
         "yf_iv": "^VXD",
         "cboe_csv": "VXD_History.csv",
@@ -54,7 +63,7 @@ ASSETS = {
 }
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept": "application/json, text/plain, */*",
 }
 
@@ -116,11 +125,9 @@ def parse_groups(curr, prev, asset_type, total_oi):
         s_val = num(curr, s_keys)
         sp_val = num(curr, sp_keys) if sp_keys else 0
         n_val = l_val - s_val
-
         pl_val = num(prev, l_keys)
         ps_val = num(prev, s_keys)
         pn_val = pl_val - ps_val
-
         groups.append({
             "name": name,
             "long": l_val,
@@ -162,13 +169,11 @@ def get_cot(symbol):
         short_pos = num(r, s_keys)
         spread_pos = num(r, sp_keys)
         net_pos = long_pos - short_pos
-
         prev = rows[i - 1] if i > 0 else r
         p_long = num(prev, l_keys)
         p_short = num(prev, s_keys)
         p_spread = num(prev, sp_keys)
         p_net = p_long - p_short
-
         history.append({
             "date": r["report_date_as_yyyy_mm_dd"][:10],
             "long": long_pos,
@@ -185,7 +190,6 @@ def get_cot(symbol):
     prev_row = rows[-2] if len(rows) > 1 else latest
     total_oi = num(latest, ["open_interest_all"])
     prev_oi = num(prev_row, ["open_interest_all"])
-
     detail = {
         "primary_group": "Managed Money" if cfg["type"] == "disagg" else "Leveraged Funds",
         "total_oi": total_oi,
@@ -203,7 +207,6 @@ def get_cot(symbol):
 
 def get_futures_price(symbol):
     cfg = ASSETS[symbol]
-    # 1. Primary: TradingView Futures Scanner
     try:
         res = http_post_json(
             "https://scanner.tradingview.com/futures/scan",
@@ -212,17 +215,13 @@ def get_futures_price(symbol):
         )
         items = res.get("data", [])
         if items and items[0].get("d") and items[0]["d"][0] is not None:
-            price = float(items[0]["d"][0])
-            chg_pct = float(items[0]["d"][1] or 0.0)
-            return round(price, cfg["decimals"]), round(chg_pct, 2), "TradingView Futures"
+            return round(float(items[0]["d"][0]), cfg["decimals"]), round(float(items[0]["d"][1] or 0.0), 2), "TradingView Futures"
     except Exception:
         pass
 
-    # 2. Backup: Yahoo Finance Futures
     try:
         y_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(cfg['yf_fut'])}?interval=1d&range=2d"
-        y_data = http_get_json(y_url, timeout=12)
-        meta = y_data["chart"]["result"][0]["meta"]
+        meta = http_get_json(y_url, timeout=12)["chart"]["result"][0]["meta"]
         price = float(meta["regularMarketPrice"])
         prev = float(meta.get("chartPreviousClose") or price)
         chg_pct = ((price - prev) / prev * 100) if prev else 0.0
@@ -231,18 +230,121 @@ def get_futures_price(symbol):
         return 0.0, 0.0, "Unavailable"
 
 
-def get_atm_iv(symbol):
+def norm_cdf(x):
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def black76_iv(option_price, F, K, T, is_call=True, r=0.045):
+    if option_price <= 0 or F <= 0 or K <= 0 or T <= 0:
+        return None
+    df = math.exp(-r * T)
+    intrinsic = df * max(F - K, 0.0) if is_call else df * max(K - F, 0.0)
+    if option_price <= intrinsic:
+        return None
+    lo, hi = 0.01, 3.0
+    for _ in range(55):
+        mid = 0.5 * (lo + hi)
+        vol_t = mid * math.sqrt(T)
+        d1 = (math.log(F / K) + 0.5 * mid * mid * T) / vol_t
+        d2 = d1 - vol_t
+        theo = df * (F * norm_cdf(d1) - K * norm_cdf(d2)) if is_call else df * (K * norm_cdf(-d2) - F * norm_cdf(-d1))
+        if theo < option_price:
+            lo = mid
+        else:
+            hi = mid
+    return round(0.5 * (lo + hi) * 100.0, 2)
+
+
+def parse_cme_num(val):
+    if val is None:
+        return None
+    s = str(val).replace(",", "").replace("A", "").replace("B", "").strip()
+    if not s or s in ("-", "CAB", "N/A"):
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def get_cme_next_expiry_iv(symbol, fut_price):
+    if cffi_requests is None:
+        return None, None, "curl_cffi not installed"
+    cfg = ASSETS[symbol]
+    prod_id = cfg["cme_prod_id"]
+    cme_headers = {
+        "Referer": "https://www.cmegroup.com/markets/metals/precious/gold.quotes.options.html",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    try:
+        sess = cffi_requests.Session(impersonate="chrome124")
+        cat_url = f"https://www.cmegroup.com/CmeWS/mvc/Options/Categories/List/{prod_id}/G?optionTypeFilter=all"
+        r1 = sess.get(cat_url, headers=cme_headers, timeout=15)
+        if r1.status_code != 200:
+            return None, None, f"CME Categories HTTP {r1.status_code}"
+        cats = r1.json()
+        if not cats:
+            return None, None, "CME Categories empty"
+
+        candidates = []
+        for c in cats:
+            opt_pid = c.get("id") or c.get("optionProductId") or prod_id
+            for exp in c.get("expirations", []):
+                exp_id = exp.get("expiration")
+                label = exp.get("label", "")
+                exp_date_str = exp.get("expirationDate") or exp.get("lastTradeDate") or ""
+                if exp_id:
+                    candidates.append((exp_date_str, opt_pid, exp_id, label))
+        if not candidates:
+            return None, None, "CME no expirations found"
+
+        candidates.sort(key=lambda x: x[0] or "9999-99-99")
+        exp_date_str, opt_pid, exp_id, label = candidates[0]
+
+        q_url = f"https://www.cmegroup.com/CmeWS/mvc/Quotes/Option/{opt_pid}/G/{exp_id}/ATM?optionProductId={opt_pid}&strikeRange=ATM"
+        r2 = sess.get(q_url, headers=cme_headers, timeout=15)
+        if r2.status_code != 200:
+            return None, None, f"CME Quotes HTTP {r2.status_code}"
+        q_data = r2.json()
+        quotes = q_data.get("optionContractQuotes", [])
+        if not quotes:
+            return None, None, "CME Quotes empty"
+
+        dte_days = 1.0
+        if exp_date_str:
+            try:
+                exp_dt = datetime.strptime(exp_date_str[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+                diff = (exp_dt - datetime.now(timezone.utc)).total_seconds() / 86400.0
+                dte_days = max(diff + 0.75, 0.5)
+            except Exception:
+                dte_days = 1.0
+        T = dte_days / 365.0
+
+        best_q = min(quotes, key=lambda q: abs((parse_cme_num(q.get("strikePrice")) or 0) - fut_price))
+        K = parse_cme_num(best_q.get("strikePrice"))
+        ivs = []
+        for side, is_call in (("call", True), ("put", False)):
+            s_obj = best_q.get(side) or {}
+            px = parse_cme_num(s_obj.get("last")) or parse_cme_num(s_obj.get("priorSettle"))
+            if px and K:
+                iv = black76_iv(px, fut_price, K, T, is_call=is_call)
+                if iv and 3.0 < iv < 250.0:
+                    ivs.append(iv)
+        if ivs:
+            atm_iv = round(sum(ivs) / len(ivs), 2)
+            return atm_iv, f"CME Direct ({exp_id} · {label})", f"OK (pid={opt_pid}, exp={exp_id}, dte={dte_days:.2f}d)"
+        return None, None, f"CME Quotes OK but IV calc failed (exp={exp_id})"
+    except Exception as e:
+        return None, None, f"CME Error: {str(e)[:120]}"
+
+
+def get_fallback_iv(symbol):
     cfg = ASSETS[symbol]
     label = cfg["iv_label"]
-
-    # 1. Primary: TradingView Global Scanner (CBOE Volatility Indices: GVZ, VIX, VXN, VXD)
     for endpoint in ("https://scanner.tradingview.com/global/scan", "https://scanner.tradingview.com/america/scan"):
         try:
-            res = http_post_json(
-                endpoint,
-                {"symbols": {"tickers": cfg["tv_iv"]}, "columns": ["close"]},
-                timeout=12,
-            )
+            res = http_post_json(endpoint, {"symbols": {"tickers": cfg["tv_iv"]}, "columns": ["close"]}, timeout=12)
             for item in res.get("data", []):
                 d = item.get("d") or []
                 if d and d[0] is not None and float(d[0]) > 0:
@@ -250,31 +352,24 @@ def get_atm_iv(symbol):
         except Exception:
             pass
 
-    # 2. Backup 1: Yahoo Finance v8 Chart API (^GVZ, ^VIX, ^VXN, ^VXD)
     try:
         y_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(cfg['yf_iv'])}?interval=1d&range=5d"
-        y_data = http_get_json(y_url, timeout=12)
-        meta = y_data["chart"]["result"][0]["meta"]
+        meta = http_get_json(y_url, timeout=12)["chart"]["result"][0]["meta"]
         val = float(meta.get("regularMarketPrice") or meta.get("chartPreviousClose") or 0)
         if val > 0:
             return round(val, 2), f"Yahoo ({label})"
     except Exception:
         pass
 
-    # 3. Backup 2: CBOE Official Daily History CSV
     try:
         c_url = f"https://cdn.cboe.com/api/global/us_indices/daily_prices/{cfg['cboe_csv']}"
-        text = http_get_text(c_url, timeout=15)
-        rows = list(csv.DictReader(io.StringIO(text)))
+        rows = list(csv.DictReader(io.StringIO(http_get_text(c_url, timeout=15))))
         for row in reversed(rows):
             close_val = row.get("CLOSE") or row.get("Close") or ""
-            if close_val.strip():
-                val = float(close_val)
-                if val > 0:
-                    return round(val, 2), f"CBOE CSV ({label})"
+            if close_val.strip() and float(close_val) > 0:
+                return round(float(close_val), 2), f"CBOE CSV ({label})"
     except Exception:
         pass
-
     return 20.0, "Fallback Default"
 
 
@@ -282,7 +377,14 @@ def build_expected_move(symbol):
     cfg = ASSETS[symbol]
     dec = cfg["decimals"]
     price, chg_pct, price_src = get_futures_price(symbol)
-    atm_iv, iv_src = get_atm_iv(symbol)
+
+    cme_iv, cme_src, cme_status = get_cme_next_expiry_iv(symbol, price)
+    if cme_iv:
+        atm_iv, iv_src = cme_iv, cme_src
+    else:
+        atm_iv, iv_src = get_fallback_iv(symbol)
+
+    print(f"[{symbol}] Price={price} | IV={atm_iv}% ({iv_src}) | CME_Status={cme_status}")
 
     def calc_levels(dte):
         sd1 = price * (atm_iv / 100.0) * math.sqrt(dte / 365.0)
@@ -308,6 +410,7 @@ def build_expected_move(symbol):
         "price_source": price_src,
         "atm_iv": atm_iv,
         "iv_source": iv_src,
+        "cme_status": cme_status,
         "daily_1d": calc_levels(1.0),
         "dte_grid": [calc_levels(d) for d in dte_steps],
     }
@@ -315,10 +418,7 @@ def build_expected_move(symbol):
 
 if __name__ == "__main__":
     thai_tz = timezone(timedelta(hours=7))
-    cot_history = {}
-    cot_detail = {}
-    expected_move = {}
-
+    cot_history, cot_detail, expected_move = {}, {}, {}
     for sym in ASSETS:
         h, d = get_cot(sym)
         cot_history[sym] = h
@@ -333,4 +433,4 @@ if __name__ == "__main__":
     }
     with open("cot_data.json", "w", encoding="utf-8") as f:
         json.dump(output, f, indent=2, ensure_ascii=False)
-    print("Saved cot_data.json with Expected Move successfully!")
+    print("Saved cot_data.json successfully!")
