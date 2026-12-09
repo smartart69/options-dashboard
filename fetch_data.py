@@ -58,7 +58,7 @@ ASSETS = {
         "type": "tff",
         "tv_sym": "CBOT_MINI:YM1!",
         "yf_fut": "YM=F",
-        "cme_cal_ids": [142, 141],
+        "cme_cal_ids": [141, 142, 436, 124603],
         "cme_quote_pids": [142, 141],
         "tv_iv": ["CBOE:VXD", "TVC:VXD"],
         "yf_iv": "^VXD",
@@ -291,19 +291,51 @@ def parse_exp_date(date_val):
 
 
 def build_exp_candidates(prod_code):
-    codes = []
-    # Find month code letter followed by digit(s) (e.g. Z26 -> Z6, Z26)
+    codes = [prod_code]
     for i, ch in enumerate(prod_code):
         if ch in MONTH_CODES and i + 1 < len(prod_code) and prod_code[i + 1].isdigit():
             yr_part = prod_code[i + 1:]
-            codes.append(ch + yr_part[-1])
             codes.append(ch + yr_part)
-    codes.append(prod_code)
+            codes.append(ch + yr_part[-1])
     seen = []
     for c in codes:
         if c and c not in seen:
             seen.append(c)
     return seen
+
+
+def extract_iv_from_quotes(q_data, fut_price, dte_days):
+    quotes = (
+        q_data.get("optionContractQuotes")
+        or q_data.get("quotes")
+        or q_data.get("rows")
+        or []
+    )
+    if not quotes and isinstance(q_data.get("data"), list):
+        quotes = q_data["data"]
+    if not quotes:
+        return None, None, "empty quotes"
+
+    T = max(dte_days, 0.5) / 365.0
+    best_q = min(quotes, key=lambda q: abs((parse_cme_num(q.get("strikePrice") or q.get("strike")) or 0) - fut_price))
+    K = parse_cme_num(best_q.get("strikePrice") or best_q.get("strike"))
+    if not K:
+        return None, None, "no strike K"
+
+    ivs = []
+    for side, is_call in (("call", True), ("put", False)):
+        s_obj = best_q.get(side)
+        if isinstance(s_obj, dict):
+            px = parse_cme_num(s_obj.get("last") or s_obj.get("priorSettle") or s_obj.get("close") or s_obj.get("settlement"))
+        else:
+            px = parse_cme_num(best_q.get(f"{side}Last") or best_q.get(f"{side}PriorSettle"))
+        if px:
+            iv = black76_iv(px, fut_price, K, T, is_call=is_call)
+            if iv and 3.0 < iv < 250.0:
+                ivs.append(iv)
+    if ivs:
+        return round(sum(ivs) / len(ivs), 2), K, "ok"
+    return None, K, f"iv out of range/intrinsic (K={K})"
 
 
 def get_cme_next_expiry_iv(symbol, fut_price):
@@ -336,7 +368,7 @@ def get_cme_next_expiry_iv(symbol, fut_price):
                 for e in item.get("calendarEntries") or []:
                     if not isinstance(e, dict):
                         continue
-                    prod_code = str(e.get("productCode") or "").strip()
+                    prod_code = str(e.get("productCode") or e.get("code") or "").strip()
                     if not prod_code:
                         continue
                     dt = parse_exp_date(e.get("lastTrade")) or parse_exp_date(e.get("expirationDate"))
@@ -355,37 +387,29 @@ def get_cme_next_expiry_iv(symbol, fut_price):
         candidates.sort(key=lambda x: x[0])
 
         last_err = ""
-        for days_left, prod_code, label in candidates[:3]:
+        for days_left, prod_code, label in candidates[:2]:
             exp_codes = build_exp_candidates(prod_code)
+            dte_days = max(days_left + 0.75, 0.5) if days_left < 900 else 1.0
             for pid in cfg["cme_quote_pids"]:
                 for exp_code in exp_codes:
-                    q_url = f"https://www.cmegroup.com/CmeWS/mvc/Quotes/Option/{pid}/G/{exp_code}/ATM?optionProductId={pid}&strikeRange=ATM"
-                    r2 = sess.get(q_url, headers=cme_headers, timeout=15)
-                    if r2.status_code != 200:
-                        last_err = f"Quotes({pid}/{exp_code}) HTTP {r2.status_code}"
-                        continue
-                    q_data = r2.json()
-                    quotes = q_data.get("optionContractQuotes") or q_data.get("quotes") or []
-                    if not quotes:
-                        last_err = f"Quotes({pid}/{exp_code}) empty"
-                        continue
-
-                    dte_days = max(days_left + 0.75, 0.5) if days_left < 900 else 1.0
-                    T = dte_days / 365.0
-                    best_q = min(quotes, key=lambda q: abs((parse_cme_num(q.get("strikePrice")) or 0) - fut_price))
-                    K = parse_cme_num(best_q.get("strikePrice"))
-                    ivs = []
-                    for side, is_call in (("call", True), ("put", False)):
-                        s_obj = best_q.get(side) or {}
-                        px = parse_cme_num(s_obj.get("last")) or parse_cme_num(s_obj.get("priorSettle"))
-                        if px and K:
-                            iv = black76_iv(px, fut_price, K, T, is_call=is_call)
-                            if iv and 3.0 < iv < 250.0:
-                                ivs.append(iv)
-                    if ivs:
-                        atm_iv = round(sum(ivs) / len(ivs), 2)
-                        return atm_iv, f"CME Direct ({prod_code} · {label})", f"OK (pid={pid}, exp={exp_code}, dte={dte_days:.2f}d, K={K})"
-                    last_err = f"Quotes({pid}/{exp_code}) IV failed (K={K})"
+                    url_variants = [
+                        f"https://www.cmegroup.com/CmeWS/mvc/Quotes/Option/{pid}/G/{exp_code}/ATM?optionProductId={pid}&expiration={exp_code}&strikeRange=ATM",
+                        f"https://www.cmegroup.com/CmeWS/mvc/Quotes/Option/{pid}/G/{exp_code}/ALL?optionProductId={pid}&expiration={exp_code}&strikeRange=ALL",
+                    ]
+                    for q_url in url_variants:
+                        r2 = sess.get(q_url, headers=cme_headers, timeout=15)
+                        if r2.status_code != 200:
+                            last_err = f"Quotes({pid}/{exp_code}) HTTP {r2.status_code}"
+                            continue
+                        try:
+                            q_data = r2.json()
+                        except Exception:
+                            last_err = f"Quotes({pid}/{exp_code}) non-JSON"
+                            continue
+                        iv_val, K, reason = extract_iv_from_quotes(q_data, fut_price, dte_days)
+                        if iv_val:
+                            return iv_val, f"CME Direct ({prod_code} · {label})", f"OK (pid={pid}, exp={exp_code}, dte={dte_days:.2f}d, K={K})"
+                        last_err = f"Quotes({pid}/{exp_code}) {reason}"
 
         return None, None, f"Cal OK ({prod_code}, {days_left:.1f}d) -> {last_err}"
     except Exception as e:
