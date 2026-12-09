@@ -17,7 +17,7 @@ ASSETS = {
         "type": "disagg",
         "tv_sym": "COMEX:GC1!",
         "yf_fut": "GC=F",
-        "cme_prod_id": 437,
+        "cme_opt_id": 192,
         "tv_iv": ["CBOE:GVZ", "TVC:GVZ"],
         "yf_iv": "^GVZ",
         "cboe_csv": "GVZ_History.csv",
@@ -29,7 +29,7 @@ ASSETS = {
         "type": "tff",
         "tv_sym": "CME_MINI:ES1!",
         "yf_fut": "ES=F",
-        "cme_prod_id": 133,
+        "cme_opt_id": 138,
         "tv_iv": ["CBOE:VIX", "TVC:VIX"],
         "yf_iv": "^VIX",
         "cboe_csv": "VIX_History.csv",
@@ -41,7 +41,7 @@ ASSETS = {
         "type": "tff",
         "tv_sym": "CME_MINI:NQ1!",
         "yf_fut": "NQ=F",
-        "cme_prod_id": 146,
+        "cme_opt_id": 148,
         "tv_iv": ["CBOE:VXN", "TVC:VXN"],
         "yf_iv": "^VXN",
         "cboe_csv": "VXN_History.csv",
@@ -53,7 +53,7 @@ ASSETS = {
         "type": "tff",
         "tv_sym": "CBOT_MINI:YM1!",
         "yf_fut": "YM=F",
-        "cme_prod_id": 141,
+        "cme_opt_id": 142,
         "tv_iv": ["CBOE:VXD", "TVC:VXD"],
         "yf_iv": "^VXD",
         "cboe_csv": "VXD_History.csv",
@@ -271,7 +271,7 @@ def get_cme_next_expiry_iv(symbol, fut_price):
     if cffi_requests is None:
         return None, None, "curl_cffi not installed"
     cfg = ASSETS[symbol]
-    prod_id = cfg["cme_prod_id"]
+    opt_id = cfg["cme_opt_id"]
     cme_headers = {
         "Referer": "https://www.cmegroup.com/markets/metals/precious/gold.quotes.options.html",
         "Accept": "application/json, text/plain, */*",
@@ -279,37 +279,38 @@ def get_cme_next_expiry_iv(symbol, fut_price):
     }
     try:
         sess = cffi_requests.Session(impersonate="chrome124")
-        cat_url = f"https://www.cmegroup.com/CmeWS/mvc/Options/Categories/List/{prod_id}/G?optionTypeFilter=all"
+        cat_url = f"https://www.cmegroup.com/CmeWS/mvc/Options/Categories/List/{opt_id}/G?optionTypeFilter="
         r1 = sess.get(cat_url, headers=cme_headers, timeout=15)
         if r1.status_code != 200:
-            return None, None, f"CME Categories HTTP {r1.status_code}"
+            return None, None, f"CME Categories({opt_id}) HTTP {r1.status_code}"
         cats = r1.json()
         if not cats:
-            return None, None, "CME Categories empty"
+            return None, None, f"CME Categories({opt_id}) empty"
 
         candidates = []
         for c in cats:
-            opt_pid = c.get("id") or c.get("optionProductId") or prod_id
+            pid = c.get("id") or c.get("optionProductId") or opt_id
             for exp in c.get("expirations", []):
                 exp_id = exp.get("expiration")
                 label = exp.get("label", "")
                 exp_date_str = exp.get("expirationDate") or exp.get("lastTradeDate") or ""
                 if exp_id:
-                    candidates.append((exp_date_str, opt_pid, exp_id, label))
+                    candidates.append((exp_date_str, pid, exp_id, label))
         if not candidates:
-            return None, None, "CME no expirations found"
+            sample_keys = list(cats[0].keys())[:6] if isinstance(cats, list) and cats else str(type(cats))
+            return None, None, f"CME no expirations (keys={sample_keys})"
 
         candidates.sort(key=lambda x: x[0] or "9999-99-99")
-        exp_date_str, opt_pid, exp_id, label = candidates[0]
+        exp_date_str, pid, exp_id, label = candidates[0]
 
-        q_url = f"https://www.cmegroup.com/CmeWS/mvc/Quotes/Option/{opt_pid}/G/{exp_id}/ATM?optionProductId={opt_pid}&strikeRange=ATM"
+        q_url = f"https://www.cmegroup.com/CmeWS/mvc/Quotes/Option/{pid}/G/{exp_id}/ATM?optionProductId={pid}&strikeRange=ATM"
         r2 = sess.get(q_url, headers=cme_headers, timeout=15)
         if r2.status_code != 200:
-            return None, None, f"CME Quotes HTTP {r2.status_code}"
+            return None, None, f"CME Quotes({pid}/{exp_id}) HTTP {r2.status_code}"
         q_data = r2.json()
         quotes = q_data.get("optionContractQuotes", [])
         if not quotes:
-            return None, None, "CME Quotes empty"
+            return None, None, f"CME Quotes({pid}/{exp_id}) empty"
 
         dte_days = 1.0
         if exp_date_str:
@@ -333,8 +334,8 @@ def get_cme_next_expiry_iv(symbol, fut_price):
                     ivs.append(iv)
         if ivs:
             atm_iv = round(sum(ivs) / len(ivs), 2)
-            return atm_iv, f"CME Direct ({exp_id} · {label})", f"OK (pid={opt_pid}, exp={exp_id}, dte={dte_days:.2f}d)"
-        return None, None, f"CME Quotes OK but IV calc failed (exp={exp_id})"
+            return atm_iv, f"CME Direct ({exp_id} · {label})", f"OK (pid={pid}, exp={exp_id}, dte={dte_days:.2f}d)"
+        return None, None, f"CME Quotes OK but IV calc failed (pid={pid}, exp={exp_id}, K={K})"
     except Exception as e:
         return None, None, f"CME Error: {str(e)[:120]}"
 
